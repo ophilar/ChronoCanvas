@@ -19,7 +19,7 @@ AI Studio provides `GEMINI_API_KEY` to the server-side environment. Configure `G
 
 Prerequisites: Node.js 26 LTS and npm.
 
-1. Install exactly the committed dependencies:
+1. Install dependencies:
    `npm ci`
 2. Copy `.env.example` to `.env.local`.
 3. Set `PORT` explicitly. `3000` is suitable for local development.
@@ -29,11 +29,11 @@ Prerequisites: Node.js 26 LTS and npm.
 
 ## Verification
 
-Run the complete local verification pipeline with:
+Run the checks:
 
 `npm run check`
 
-This performs TypeScript validation, Firebase rules linting, regression tests, and the production build.
+This checks TypeScript, lints Firebase rules, runs regression tests and builds the app.
 
 ## Production
 
