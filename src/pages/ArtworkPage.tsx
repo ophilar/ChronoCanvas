@@ -11,6 +11,7 @@ import {
   deleteArtworkComplete,
 } from '../lib/api';
 import { createTimelapseTiming, getMilestoneMoveTarget } from '../lib/workflow';
+import { blendTimelapseFrames, paintTimelapseFrame, recordTimelapse, verifyTimelapseVideo } from '../lib/timelapse';
 import type { Artwork, Layer, WebGPUFilterOptions } from '../types';
 import { ArtworkCanvas } from '../components/artwork/ArtworkCanvas';
 import { MilestonesList } from '../components/artwork/MilestonesList';
@@ -354,7 +355,6 @@ export default function ArtworkPage() {
     setGeneratingVideo(true);
     const toastId = toast.loading('Rendering 1080p timelapse frames...');
     let captureStream: MediaStream | null = null;
-    let recorder: MediaRecorder | null = null;
 
     try {
       const loadedImages = await Promise.all(
@@ -377,62 +377,41 @@ export default function ArtworkPage() {
       if (!context) throw new Error('Could not create video export canvas');
 
       captureStream = exportCanvas.captureStream(VIDEO_FPS);
-      recorder = new MediaRecorder(captureStream, {
+      const recorder = new MediaRecorder(captureStream, {
         mimeType: VIDEO_MIME_TYPE,
         videoBitsPerSecond: VIDEO_BIT_RATE,
       });
-      const recordedChunks: Blob[] = [];
-      recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) recordedChunks.push(event.data);
-      };
-      const recordPromise = new Promise<Blob>((resolve, reject) => {
-        if (!recorder) throw new Error('MediaRecorder was not created.');
-        recorder.onerror = () => reject(new Error('MediaRecorder failed while encoding the timelapse.'));
-        recorder.onstop = () => resolve(new Blob(recordedChunks, { type: 'video/webm' }));
-      });
-
       const timing = createTimelapseTiming(frameDelay, transitionEffect, VIDEO_FPS);
-      recorder.start();
+      const incomingCanvas = document.createElement('canvas');
+      incomingCanvas.width = VIDEO_WIDTH;
+      incomingCanvas.height = VIDEO_HEIGHT;
+      const incomingContext = incomingCanvas.getContext('2d');
+      if (!incomingContext) throw new Error('Could not create video transition canvas');
 
-      for (let index = 0; index < loadedImages.length; index += 1) {
-        const image = loadedImages[index];
-        const nextImage = loadedImages[index + 1];
-        const scale = Math.min(VIDEO_WIDTH / image.width, VIDEO_HEIGHT / image.height);
-        const x = (VIDEO_WIDTH - image.width * scale) / 2;
-        const y = (VIDEO_HEIGHT - image.height * scale) / 2;
+      const videoBlob = await recordTimelapse(recorder, async (assertRecording) => {
+        for (let index = 0; index < loadedImages.length; index += 1) {
+          assertRecording();
+          const image = loadedImages[index];
+          const nextImage = loadedImages[index + 1];
+          paintTimelapseFrame(context, image);
 
-        context.globalAlpha = 1;
-        context.fillStyle = '#1A1817';
-        context.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
-        context.drawImage(image, x, y, image.width * scale, image.height * scale);
+          if (!nextImage || transitionEffect === 'cut') {
+            await sleep(timing.frameDelayMs);
+            continue;
+          }
 
-        if (!nextImage || transitionEffect === 'cut') {
-          await sleep(timing.frameDelayMs);
-          continue;
+          paintTimelapseFrame(incomingContext, nextImage);
+          await sleep(timing.holdMs);
+          for (let step = 1; step <= timing.transitionFrames; step += 1) {
+            assertRecording();
+            blendTimelapseFrames(context, image, incomingCanvas, step / timing.transitionFrames);
+            await sleep(timing.transitionStepMs);
+          }
         }
-
-        await sleep(timing.holdMs);
-        const nextScale = Math.min(VIDEO_WIDTH / nextImage.width, VIDEO_HEIGHT / nextImage.height);
-        const nextX = (VIDEO_WIDTH - nextImage.width * nextScale) / 2;
-        const nextY = (VIDEO_HEIGHT - nextImage.height * nextScale) / 2;
-
-        for (let step = 1; step <= timing.transitionFrames; step += 1) {
-          const alpha = step / timing.transitionFrames;
-          context.fillStyle = '#1A1817';
-          context.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
-          context.globalAlpha = 1 - alpha;
-          context.drawImage(image, x, y, image.width * scale, image.height * scale);
-          context.globalAlpha = alpha;
-          context.drawImage(nextImage, nextX, nextY, nextImage.width * nextScale, nextImage.height * nextScale);
-          context.globalAlpha = 1;
-          await sleep(timing.transitionStepMs);
-        }
-      }
-
-      recorder.stop();
-      const videoBlob = await recordPromise;
+      });
       const downloadUrl = URL.createObjectURL(videoBlob);
       try {
+        await verifyTimelapseVideo(downloadUrl);
         const anchor = document.createElement('a');
         anchor.href = downloadUrl;
         anchor.download = `${artwork?.title.replace(/[^a-z0-9]/gi, '_').toLowerCase() || 'artwork'}_timelapse.webm`;
@@ -447,7 +426,6 @@ export default function ArtworkPage() {
       console.error('Export video error:', error);
       toast.error(errorMessage(error), { id: toastId });
     } finally {
-      if (recorder?.state !== 'inactive') recorder?.stop();
       captureStream?.getTracks().forEach((track) => track.stop());
       setGeneratingVideo(false);
     }
