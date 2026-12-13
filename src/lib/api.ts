@@ -11,12 +11,13 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { deleteObject, getDownloadURL, ref, uploadBytes } from 'firebase/storage';
+import { deleteObject, getDownloadURL, ref, uploadBytes, type StorageReference } from 'firebase/storage';
 import { z } from 'zod';
 import { auth, db, storage } from '../firebase';
 import type { Artwork, CanvasBounds, Layer, PerspectivePoint } from '../types';
 import { parseArtworkDocument, parseLayerDocument } from './firestoreModels';
 import { createStorageObjectPath } from './workflow';
+import { persistUploadedImage } from './imagePersistence';
 
 const errorResponseSchema = z.object({ error: z.string().min(1) }).strict();
 const canvasDetectionResponseSchema = z
@@ -165,15 +166,34 @@ function imageExtension(contentType: string): string {
   }
 }
 
-async function uploadImageToStorage(artworkId: string, imageBlob: Blob): Promise<string> {
+async function deleteStorageObject(storageRef: StorageReference): Promise<void> {
+  try {
+    await deleteObject(storageRef);
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'storage/object-not-found') return;
+    throw error;
+  }
+}
+
+async function uploadAndPersistImage<T>(
+  artworkId: string,
+  imageBlob: Blob,
+  persist: (imageUrl: string) => Promise<T>,
+): Promise<T> {
   const user = auth.currentUser;
   if (!user) throw new Error('Unauthenticated');
 
   const filename = `${crypto.randomUUID()}.${imageExtension(imageBlob.type)}`;
   const storagePath = createStorageObjectPath(user.uid, artworkId, filename);
   const storageRef = ref(storage, storagePath);
-  const snapshot = await uploadBytes(storageRef, imageBlob, { contentType: imageBlob.type });
-  return getDownloadURL(snapshot.ref);
+  return persistUploadedImage(
+    async () => {
+      const snapshot = await uploadBytes(storageRef, imageBlob, { contentType: imageBlob.type });
+      return getDownloadURL(snapshot.ref);
+    },
+    persist,
+    () => deleteStorageObject(storageRef),
+  );
 }
 
 async function deleteStorageImage(imageUrl: string): Promise<void> {
@@ -182,19 +202,7 @@ async function deleteStorageImage(imageUrl: string): Promise<void> {
     imageUrl.startsWith('https://firebasestorage.googleapis.com/') ||
     imageUrl.startsWith('https://storage.googleapis.com/');
   if (!isFirebaseUrl) throw new Error(`Unsupported stored image URL: ${imageUrl}`);
-  await deleteObject(ref(storage, imageUrl));
-}
-
-async function rollbackUploadedImage(imageUrl: string, cause: unknown): Promise<never> {
-  try {
-    await deleteStorageImage(imageUrl);
-  } catch (rollbackError) {
-    throw new AggregateError(
-      [cause, rollbackError],
-      'Layer persistence failed and the uploaded image rollback also failed.',
-    );
-  }
-  throw cause;
+  await deleteStorageObject(ref(storage, imageUrl));
 }
 
 export async function createLayer(
@@ -206,37 +214,31 @@ export async function createLayer(
   customCreatedAt?: string,
   order?: number,
 ): Promise<string> {
-  if (!auth.currentUser) throw new Error('Unauthenticated');
+  return uploadAndPersistImage(artworkId, imageBlob, async (imageUrl) => {
+    const batch = writeBatch(db);
+    const layerRef = doc(collection(db, `artworks/${artworkId}/layers`));
+    const now = new Date().toISOString();
+    const layerData: {
+      imageUrl: string;
+      techniques: string[];
+      colorPaletteSuggestions: string[];
+      createdAt: string;
+      notes?: string;
+      order?: number;
+    } = {
+      imageUrl,
+      techniques,
+      colorPaletteSuggestions,
+      createdAt: customCreatedAt ?? now,
+    };
+    if (notes) layerData.notes = notes;
+    if (order !== undefined) layerData.order = order;
 
-  const imageUrl = await uploadImageToStorage(artworkId, imageBlob);
-  const batch = writeBatch(db);
-  const layerRef = doc(collection(db, `artworks/${artworkId}/layers`));
-  const now = new Date().toISOString();
-  const layerData: {
-    imageUrl: string;
-    techniques: string[];
-    colorPaletteSuggestions: string[];
-    createdAt: string;
-    notes?: string;
-    order?: number;
-  } = {
-    imageUrl,
-    techniques,
-    colorPaletteSuggestions,
-    createdAt: customCreatedAt ?? now,
-  };
-  if (notes) layerData.notes = notes;
-  if (order !== undefined) layerData.order = order;
-
-  batch.set(layerRef, layerData);
-  batch.update(doc(db, 'artworks', artworkId), { updatedAt: now });
-
-  try {
+    batch.set(layerRef, layerData);
+    batch.update(doc(db, 'artworks', artworkId), { updatedAt: now });
     await batch.commit();
-  } catch (error) {
-    return rollbackUploadedImage(imageUrl, error);
-  }
-  return layerRef.id;
+    return layerRef.id;
+  });
 }
 
 export async function replaceLayerImage(
@@ -245,12 +247,10 @@ export async function replaceLayerImage(
   imageBlob: Blob,
   previousImageUrl: string,
 ): Promise<string> {
-  const imageUrl = await uploadImageToStorage(artworkId, imageBlob);
-  try {
-    await updateDoc(doc(db, `artworks/${artworkId}/layers`, layerId), { imageUrl });
-  } catch (error) {
-    return rollbackUploadedImage(imageUrl, error);
-  }
+  const imageUrl = await uploadAndPersistImage(artworkId, imageBlob, async (url) => {
+    await updateDoc(doc(db, `artworks/${artworkId}/layers`, layerId), { imageUrl: url });
+    return url;
+  });
 
   if (previousImageUrl !== imageUrl) await deleteStorageImage(previousImageUrl);
   return imageUrl;
