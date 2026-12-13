@@ -62,9 +62,14 @@ export default function Dashboard() {
   const executeDelete = async (id: string) => {
     const toastId = toast.loading('Deleting project and progress photos...');
     try {
-      await deleteArtworkComplete(id);
+      const cleanupError = await deleteArtworkComplete(id);
       setConfirmDeleteId(null);
-      toast.success('Project deleted', { id: toastId });
+      if (cleanupError) {
+        console.warn(cleanupError);
+        toast(cleanupError.message, { id: toastId, icon: '⚠️' });
+      } else {
+        toast.success('Project deleted', { id: toastId });
+      }
     } catch (error) {
       console.error('Delete artwork error:', error);
       toast.error(errorMessage(error), { id: toastId });

@@ -12,7 +12,7 @@ interface CropModalProps {
   imageSrc: string | null;
   baseLayerImageUrl?: string;
   onClose: () => void;
-  onSave: (croppedBlob: Blob) => Promise<void>;
+  onSave: (croppedBlob: Blob) => Promise<AggregateError | null>;
 }
 
 function errorMessage(error: unknown): string {
@@ -181,8 +181,13 @@ export const CropModal: React.FC<CropModalProps> = ({
       }
 
       toast.loading('Saving milestone...', { id: toastId });
-      await onSave(finalBlob);
-      toast.success('Milestone saved.', { id: toastId });
+      const cleanupError = await onSave(finalBlob);
+      if (cleanupError) {
+        console.warn(cleanupError);
+        toast(cleanupError.message, { id: toastId, icon: '⚠️' });
+      } else {
+        toast.success('Milestone saved.', { id: toastId });
+      }
     } catch (error) {
       console.error('Save error:', error);
       toast.error(errorMessage(error), { id: toastId });

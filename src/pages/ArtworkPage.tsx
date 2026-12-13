@@ -262,15 +262,13 @@ export default function ArtworkPage() {
     setCropModalOpen(true);
   };
 
-  const handleSaveCroppedImage = async (croppedBlob: Blob) => {
+  const handleSaveCroppedImage = async (croppedBlob: Blob): Promise<AggregateError | null> => {
     if (!id) throw new Error('Artwork route is missing its identifier.');
 
     if (recalculatingLayer) {
-      await replaceLayerImage(id, recalculatingLayer.id, croppedBlob, recalculatingLayer.imageUrl);
-      setRecalculatingLayer(null);
-      setCropModalOpen(false);
-      setCurrentCroppingImageSrc(null);
-      return;
+      const { cleanupError } = await replaceLayerImage(id, recalculatingLayer.id, croppedBlob, recalculatingLayer.imageUrl);
+      closeCropSession();
+      return cleanupError;
     }
 
     const sourceFile = pendingFiles[pendingFileIndex];
@@ -293,9 +291,10 @@ export default function ArtworkPage() {
     if (nextIndex < pendingFiles.length) {
       setPendingFileIndex(nextIndex);
       showFileInCropper(pendingFiles[nextIndex]);
-      return;
+      return null;
     }
     closeCropSession();
+    return null;
   };
 
   const handleMoveLayer = async (index: number, direction: 'up' | 'down') => {
@@ -322,8 +321,13 @@ export default function ArtworkPage() {
   const handleDeleteLayer = async (layerId: string, imageUrl: string) => {
     if (!id) return;
     try {
-      await deleteLayer(id, layerId, imageUrl);
-      toast.success('Milestone deleted');
+      const cleanupError = await deleteLayer(id, layerId, imageUrl);
+      if (cleanupError) {
+        console.warn(cleanupError);
+        toast(cleanupError.message, { icon: '⚠️' });
+      } else {
+        toast.success('Milestone deleted');
+      }
     } catch (error) {
       console.error('Delete layer error:', error);
       toast.error(errorMessage(error));
@@ -333,9 +337,14 @@ export default function ArtworkPage() {
   const handleDeleteArtwork = async () => {
     if (!id) return;
     try {
-      await deleteArtworkComplete(id);
-      toast.success('Artwork deleted');
+      const cleanupError = await deleteArtworkComplete(id);
       navigate('/dashboard');
+      if (cleanupError) {
+        console.warn(cleanupError);
+        toast(cleanupError.message, { icon: '⚠️' });
+      } else {
+        toast.success('Artwork deleted');
+      }
     } catch (error) {
       console.error('Delete artwork error:', error);
       toast.error(errorMessage(error));

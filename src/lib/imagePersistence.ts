@@ -14,3 +14,15 @@ export async function persistUploadedImage<T>(
     throw error;
   }
 }
+
+export async function cleanupCommittedImages(
+  imageUrls: string[],
+  remove: (imageUrl: string) => Promise<void>,
+  message: string,
+): Promise<AggregateError | null> {
+  const results = await Promise.allSettled(imageUrls.map(async (url) => remove(url)));
+  const errors = results
+    .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    .map((result) => result.reason);
+  return errors.length > 0 ? new AggregateError(errors, message) : null;
+}

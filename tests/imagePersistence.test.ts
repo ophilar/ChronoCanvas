@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { persistUploadedImage } from '../src/lib/imagePersistence.ts';
+import { cleanupCommittedImages, persistUploadedImage } from '../src/lib/imagePersistence.ts';
 
 test('successful persistence keeps the uploaded image', async () => {
   const calls: string[] = [];
@@ -47,4 +47,28 @@ test('a failed rollback preserves both errors', async () => {
     assert.deepEqual(error.errors, [failure, rollbackFailure]);
     return true;
   });
+});
+
+test('successful or empty post-commit cleanup returns no warning', async () => {
+  const calls: string[] = [];
+  const remove = async (url: string) => { calls.push(url); };
+  assert.equal(await cleanupCommittedImages([], remove, 'cleanup failed'), null);
+  assert.equal(await cleanupCommittedImages(['old'], remove, 'cleanup failed'), null);
+  assert.deepEqual(calls, ['old']);
+});
+
+test('post-commit cleanup attempts every image and returns all errors without rejecting', async () => {
+  const first = new Error('permission denied');
+  const second = new Error('network failure');
+  const calls: string[] = [];
+  const warning = await cleanupCommittedImages(['a', 'b', 'c'], (url) => {
+    calls.push(url);
+    if (url === 'a') throw first;
+    if (url === 'b') return Promise.reject(second);
+    return Promise.resolve();
+  }, 'Artwork deleted, but cleanup failed.');
+  assert.deepEqual(calls, ['a', 'b', 'c']);
+  assert.ok(warning instanceof AggregateError);
+  assert.equal(warning.message, 'Artwork deleted, but cleanup failed.');
+  assert.deepEqual(warning.errors, [first, second]);
 });

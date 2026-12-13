@@ -17,7 +17,7 @@ import { auth, db, storage } from '../firebase';
 import type { Artwork, CanvasBounds, Layer, PerspectivePoint } from '../types';
 import { parseArtworkDocument, parseLayerDocument } from './firestoreModels';
 import { createStorageObjectPath } from './workflow';
-import { persistUploadedImage } from './imagePersistence';
+import { cleanupCommittedImages, persistUploadedImage } from './imagePersistence';
 
 const errorResponseSchema = z.object({ error: z.string().min(1) }).strict();
 const canvasDetectionResponseSchema = z
@@ -246,14 +246,18 @@ export async function replaceLayerImage(
   layerId: string,
   imageBlob: Blob,
   previousImageUrl: string,
-): Promise<string> {
+): Promise<{ imageUrl: string; cleanupError: AggregateError | null }> {
   const imageUrl = await uploadAndPersistImage(artworkId, imageBlob, async (url) => {
     await updateDoc(doc(db, `artworks/${artworkId}/layers`, layerId), { imageUrl: url });
     return url;
   });
 
-  if (previousImageUrl !== imageUrl) await deleteStorageImage(previousImageUrl);
-  return imageUrl;
+  const cleanupError = await cleanupCommittedImages(
+    previousImageUrl !== imageUrl ? [previousImageUrl] : [],
+    deleteStorageImage,
+    'Milestone saved, but the previous image could not be removed.',
+  );
+  return { imageUrl, cleanupError };
 }
 
 export async function updateLayersOrder(
@@ -271,12 +275,12 @@ export async function deleteLayer(
   artworkId: string,
   layerId: string,
   imageUrl: string,
-): Promise<void> {
+): Promise<AggregateError | null> {
   await deleteDoc(doc(db, `artworks/${artworkId}/layers`, layerId));
-  await deleteStorageImage(imageUrl);
+  return cleanupCommittedImages([imageUrl], deleteStorageImage, 'Milestone deleted, but its stored image could not be removed.');
 }
 
-export async function deleteArtworkComplete(artworkId: string): Promise<void> {
+export async function deleteArtworkComplete(artworkId: string): Promise<AggregateError | null> {
   if (!auth.currentUser) throw new Error('Unauthenticated');
 
   const layersSnapshot = await getDocs(collection(db, `artworks/${artworkId}/layers`));
@@ -289,18 +293,11 @@ export async function deleteArtworkComplete(artworkId: string): Promise<void> {
   batch.delete(doc(db, 'artworks', artworkId));
   await batch.commit();
 
-  const cleanupResults = await Promise.allSettled(
-    layers.map((layer) => deleteStorageImage(layer.imageUrl)),
+  return cleanupCommittedImages(
+    layers.map((layer) => layer.imageUrl),
+    deleteStorageImage,
+    'Artwork deleted, but one or more stored images could not be removed.',
   );
-  const cleanupErrors = cleanupResults
-    .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-    .map((result) => result.reason);
-  if (cleanupErrors.length > 0) {
-    throw new AggregateError(
-      cleanupErrors,
-      'Artwork was deleted, but one or more stored images could not be removed.',
-    );
-  }
 }
 
 export async function detectCanvasBoundsApi(
